@@ -363,6 +363,168 @@ def prepare_export(core, kind, key):
 
 
 # ==================== MAIN APP ====================
+def render_experiment():
+    from backend.modules.experiment import combine_csv_files, experiment_models, run_experiment
+
+    st.header("Experiments")
+    st.write("Fit a classification or regression model and evaluate it on reserved rows.")
+    uploads = st.file_uploader(
+        "Upload one or more CSV files",
+        type=["csv"],
+        accept_multiple_files=True,
+        key="experiment_uploads",
+        help="Files must contain the same columns. To test on the newest file, place it last.",
+    )
+    if not uploads:
+        for key in ("experiment_input", "experiment_output"):
+            st.session_state.pop(key, None)
+        st.info("Upload a CSV to get started. Use multiple files for a final-file holdout.")
+        return
+
+    files = [(upload.name, upload.getvalue()) for upload in uploads]
+    token = tuple((name, hashlib.sha256(content).hexdigest()) for name, content in files)
+    cached = st.session_state.get("experiment_input")
+    if cached is None or cached[0] != token:
+        st.session_state.pop("experiment_output", None)
+        try:
+            frame, groups = combine_csv_files(uploads)
+        except (ValueError, TypeError) as error:
+            st.error(str(error))
+            return
+        st.session_state.experiment_input = (token, frame, groups)
+    else:
+        _, frame, groups = cached
+
+    st.caption(f"{len(frame):,} rows · {len(frame.columns):,} columns · {len(files):,} files")
+    with st.expander("File order and data preview"):
+        st.dataframe(
+            pd.DataFrame({"Order": range(1, len(files) + 1), "File": [name for name, _ in files]}),
+            hide_index=True,
+            use_container_width=True,
+        )
+        st.dataframe(frame.head(20), hide_index=True, use_container_width=True)
+
+    target_column, task_column, model_column = st.columns(3)
+    target = target_column.selectbox("Target", frame.columns, index=len(frame.columns) - 1, key="experiment_target")
+    task = task_column.selectbox("Task", ["classification", "regression"], format_func=str.title, key="experiment_task")
+    model = model_column.selectbox("Model", experiment_models(task), key="experiment_model")
+    split_column, folds_column = st.columns([2, 1])
+    strategies = ["random", "final_file"] if len(files) >= 4 else ["random"]
+    split_labels = {"random": "Random holdout", "final_file": "Final file holdout"}
+    holdout = split_column.selectbox(
+        "Holdout strategy",
+        strategies,
+        format_func=split_labels.__getitem__,
+        key="experiment_holdout",
+    )
+    max_folds = min(10, len(files) - 2) if holdout == "final_file" else 10
+    folds = folds_column.number_input(
+        "CV folds", min_value=2, max_value=max_folds, value=min(5, max_folds), step=1,
+        key=f"experiment_folds_{holdout}_{max_folds}",
+    )
+    if holdout == "final_file":
+        st.caption(f"Reserved file · {files[-1][0]}")
+    else:
+        st.caption("Random holdout reserves a subset of rows from the uploaded data.")
+        if len(files) < 4:
+            st.caption("Final-file holdout requires at least four files in chronological order.")
+
+    recipe = None
+    if task == "classification":
+        recipe = st.selectbox(
+            "Feature recipe", [None, "heart_failure"], key="experiment_recipe",
+            format_func=lambda value: "Heart failure (raw columns)" if value else "None",
+            help="Apply domain-specific features from the raw heart failure study predictors.",
+        )
+
+    excluded = st.multiselect(
+        "Exclude predictors",
+        [column for column in frame.columns if column != target],
+        key="experiment_excluded",
+        help="Exclude any columns unavailable at prediction time, including other measured outcomes.",
+    )
+    tune_features = False
+    if holdout == "random":
+        tune_features = st.checkbox(
+            "Tune feature count",
+            key="experiment_tune_features",
+            help="Choose how many features to keep using an inner cross-validation search.",
+        )
+    settings = (token, target, task, model, holdout, folds, recipe, tuple(excluded), tune_features)
+    if st.button("Run experiment", type="primary", key="experiment_run"):
+        st.session_state.pop("experiment_output", None)
+        with st.spinner("Fitting the model and evaluating folds…"):
+            try:
+                result = run_experiment(
+                    frame.drop(columns=excluded), groups, target=target, task=task, model=model,
+                    holdout=holdout, folds=folds, recipe=recipe, tune_features=tune_features,
+                )
+            except (ValueError, TypeError) as error:
+                st.error(str(error))
+                return
+        st.session_state.experiment_output = (settings, result)
+
+    output = st.session_state.get("experiment_output")
+    if output is None or output[0] != settings:
+        return
+    result = output[1]
+    st.subheader("Holdout results")
+    summary = pd.DataFrame(
+        [(name, format_metric(value) if isinstance(value, float) else str(value))
+         for name, value in result["summary"].items()],
+        columns=["Measure", "Value"],
+    )
+    st.dataframe(
+        summary,
+        hide_index=True,
+        use_container_width=True,
+    )
+    st.subheader("Cross-validation folds")
+    fold_results = result["folds"]
+    if "Selected features" in fold_results:
+        fold_results = fold_results.astype({"Selected features": "string"})
+    st.dataframe(fold_results, hide_index=True, use_container_width=True)
+    feature_search = result.get("feature_search")
+    if feature_search is not None and not feature_search.empty:
+        st.subheader("Feature-count search")
+        st.dataframe(
+            feature_search.astype({"Selected features": "string"}),
+            hide_index=True,
+            use_container_width=True,
+        )
+    if result.get("feature_ranks") is not None:
+        st.subheader("Final model feature ranks")
+        st.dataframe(result["feature_ranks"], hide_index=True, use_container_width=True)
+    st.subheader("Holdout predictions")
+    predictions = result["predictions"]
+    if task == "classification":
+        actual = predictions["Actual"].astype(str)
+        predicted = predictions["Predicted"].astype(str)
+        labels = sorted(set(actual) | set(predicted))
+        if len(labels) <= 25:
+            matrix = pd.crosstab(actual, predicted).reindex(index=labels, columns=labels, fill_value=0)
+            figure = plotly_confusion_matrix(matrix.to_numpy(), labels)
+            st.plotly_chart(figure, use_container_width=True, key="experiment_confusion")
+    else:
+        sample = predictions.sample(2500, random_state=42) if len(predictions) > 2500 else predictions
+        figure = plotly_scatter(sample, "Actual", "Predicted")
+        bounds = sample[["Actual", "Predicted"]]
+        low, high = bounds.min().min(), bounds.max().max()
+        figure.add_shape(type="line", x0=low, y0=low, x1=high, y1=high, line={"dash": "dash", "color": "gray"})
+        figure.update_layout(height=400)
+        st.plotly_chart(figure, use_container_width=True, key="experiment_scatter")
+        if len(sample) < len(predictions):
+            st.caption(f"Chart shows {len(sample):,} sampled holdout rows.")
+    st.dataframe(predictions, hide_index=True, use_container_width=True)
+    st.download_button(
+        "Download holdout predictions",
+        predictions.to_csv(index=False).encode("utf-8"),
+        file_name="experiment_predictions.csv",
+        mime="text/csv",
+        key="experiment_download",
+    )
+
+
 def main():
     core = get_core()
     st.session_state.data_loaded = core.df is not None
@@ -440,7 +602,8 @@ def main():
         "✅ Validation",
         "📈 Time Series",
         "🎯 Clustering",
-        "⚠️ Anomaly Detection"
+        "⚠️ Anomaly Detection",
+        "Experiments",
     ])
 
     # ==================== TAB 1: UPLOAD DATA ====================
@@ -704,7 +867,7 @@ def main():
             with col1:
                 method = st.selectbox(
                     "Selection Method",
-                    ["rf", "mutual_info", "anova", "correlation", "rfe", "variance", "manual"],
+                    ["rf", "mutual_info", "anova", "correlation", "rfe", "variance", "manual", "variance_threshold", "select_kbest_anova", "select_kbest_mutual_info"],
                     format_func=lambda x: {
                         "rf": "Random Forest Importance",
                         "mutual_info": "Mutual Information",
@@ -712,11 +875,18 @@ def main():
                         "correlation": "Correlation with Target",
                         "rfe": "Recursive Feature Elimination",
                         "variance": "Remove Constant Columns",
-                        "manual": "Manual Selection"
+                        "manual": "Manual Selection",
+                        "variance_threshold": "Variance Threshold (remove low variance)",
+                        "select_kbest_anova": "SelectKBest ANOVA F-test",
+                        "select_kbest_mutual_info": "SelectKBest Mutual Information"
                     }[x]
                 )
 
-                if method != "manual" and method != "variance":
+                if method in ["select_kbest_anova", "select_kbest_mutual_info"]:
+                    k = st.number_input("Keep Top K Features", 1, len(core.feature_engineer._all_input_names), min(80, len(core.feature_engineer._all_input_names)))
+                elif method == "variance_threshold":
+                    threshold = st.number_input("Variance Threshold", 0.0, 1.0, 0.001, step=0.001, format="%.4f")
+                elif method != "manual" and method != "variance":
                     k = st.number_input("Keep Top K Features", 1, len(core.feature_engineer._all_input_names), min(10, len(core.feature_engineer._all_input_names)))
 
                 if method == "manual":
@@ -732,11 +902,17 @@ def main():
                             result = core.apply_selection("manual", features=features)
                         elif method == "variance":
                             result = core.apply_selection("variance")
+                        elif method == "variance_threshold":
+                            result = core.apply_variance_threshold(threshold)
+                        elif method == "select_kbest_anova":
+                            result = core.apply_select_kbest("anova", k)
+                        elif method == "select_kbest_mutual_info":
+                            result = core.apply_select_kbest("mutual_info", k)
                         else:
                             result = core.apply_selection(method, k)
 
                         if result["success"]:
-                            st.success(f"Selected {result['total']} features: {', '.join(result['selected'][:10])}{'...' if len(result['selected']) > 10 else ''}")
+                            st.success(f"Selected {result.get('features_remaining', result.get('total', 0))} features")
                             st.rerun()
                         else:
                             report_error(result.get("message", "Failed"))
@@ -800,6 +976,84 @@ def main():
                         st.success("Restored original features")
                         st.rerun()
 
+            # Custom Transformers
+            st.divider()
+            st.subheader("🔧 Custom Transformers")
+            st.info("Add custom transformers for specific columns (e.g., custom feature engineering)")
+            
+            cust_col1, cust_col2 = st.columns(2)
+            with cust_col1:
+                trans_name = st.text_input("Transformer Name", placeholder="my_custom_transformer")
+                trans_columns = st.text_input("Columns (comma-separated)", placeholder="col1, col2, col3")
+            
+            with cust_col2:
+                trans_code = st.text_area(
+                    "Transformer Code (sklearn transformer class)",
+                    placeholder="from sklearn.preprocessing import PowerTransformer\n\nclass MyTransformer:\n    def __init__(self):\n        self.transformer = PowerTransformer()\n    def fit(self, X, y=None):\n        self.transformer.fit(X)\n        return self\n    def transform(self, X):\n        return self.transformer.transform(X)",
+                    height=150
+                )
+            
+            if st.button("Add Custom Transformer"):
+                if trans_name and trans_columns and trans_code:
+                    try:
+                        # Execute the transformer code to get the class
+                        exec_globals = {}
+                        exec(trans_code, exec_globals)
+                        # Find the class in the executed code
+                        transformer_class = None
+                        for name, obj in exec_globals.items():
+                            if isinstance(obj, type) and hasattr(obj, 'fit') and hasattr(obj, 'transform'):
+                                transformer_class = obj
+                                break
+                        
+                        if transformer_class:
+                            transformer = transformer_class()
+                            columns = [c.strip() for c in trans_columns.split(",")]
+                            result = core.add_custom_transformer(trans_name, transformer, columns)
+                            if result["success"]:
+                                st.success(f"Added transformer '{trans_name}' for columns: {columns}")
+                                st.rerun()
+                            else:
+                                report_error(result.get("message", "Failed"))
+                        else:
+                            st.error("No valid transformer class found in code")
+                    except Exception as e:
+                        st.error(f"Error: {e}")
+                else:
+                    st.error("Please provide name, columns, and transformer code")
+
+            if st.button("Remove All Custom Transformers"):
+                result = core.remove_custom_transformers()
+                if result["success"]:
+                    st.success("Removed all custom transformers")
+                    st.rerun()
+                else:
+                    report_error(result.get("message", "Failed"))
+
+            # Selection Status
+            st.divider()
+            st.subheader("📊 Selection Status")
+            status = core.get_selection_status()
+            
+            stat_col1, stat_col2, stat_col3 = st.columns(3)
+            with stat_col1:
+                st.metric("Total Original Features", status['total_original'])
+                st.metric("After Manual Selection", status['selected_after_manual'])
+            with stat_col2:
+                st.metric("Variance Threshold Applied", "Yes" if status['variance_threshold'] else "No")
+                st.metric("SelectKBest Applied", "Yes" if status['kbest']['enabled'] else "No")
+            with stat_col3:
+                st.metric("Custom Transformers", status['custom_transformers'])
+                st.metric("Final Features", status['final_features'])
+            
+            if status['kbest']['enabled']:
+                st.info(f"SelectKBest: method={status['kbest']['method']}, k={status['kbest']['k']}")
+            if status['extraction']['method']:
+                st.info(f"Extraction: {status['extraction']['method']}, components={status['extraction']['components']}")
+            
+            with st.expander("Final Feature Names"):
+                st.write(status['feature_names'])
+
             # Permutation Importance
             st.divider()
             st.subheader("🔀 Permutation Importance")
@@ -858,6 +1112,16 @@ def main():
                 max_depth = st.slider("max_depth", 1, 50, 10)
                 learning_rate = st.slider("learning_rate", 0.01, 1.0, 0.1, 0.01)
 
+            # Preprocessing Options
+            st.divider()
+            st.subheader("⚙️ Preprocessing Options")
+            prep_col1, prep_col2 = st.columns(2)
+            with prep_col1:
+                scale = st.checkbox("Scale Features", value=True)
+                scaler_type = st.selectbox("Scaler", ["standard", "minmax", "robust", "power"], index=0)
+            with prep_col2:
+                st.info("Robust/Power scalers handle outliers better for medical data")
+
             # Split & Train
             if st.button("🚀 Split & Train", type="primary", use_container_width=True):
                 with st.spinner("Splitting data and training model..."):
@@ -865,6 +1129,8 @@ def main():
                     split_result = core.split_data(
                         target_col,
                         test_size=test_size,
+                        scale=scale,
+                        scaler_type=scaler_type,
                         problem_type=problem_type
                     )
 
@@ -920,7 +1186,7 @@ def main():
             st.subheader("🏆 Compare All Models")
             if st.button("Compare All Models"):
                 with st.spinner("Training and comparing all models..."):
-                    split_result = core.split_data(target_col, test_size=test_size, problem_type=problem_type)
+                    split_result = core.split_data(target_col, test_size=test_size, scale=scale, scaler_type=scaler_type, problem_type=problem_type)
                     if split_result["success"]:
                         comparison = core.train_all_models(use_smote=use_smote, class_weight=class_weight if class_weight != "none" else None)
                         st.dataframe(comparison, use_container_width=True)
@@ -942,7 +1208,7 @@ def main():
                 with st.spinner(f"Running {tune_method}..."):
                     # Need to split first if not done
                     # Reuse identical splits; refresh changed target/task/options.
-                    core.split_data(target_col, test_size=test_size, problem_type=problem_type)
+                    core.split_data(target_col, test_size=test_size, scale=scale, scaler_type=scaler_type, problem_type=problem_type)
 
                     if tune_method == "Optuna":
                         result = core.tune_with_optuna(tune_model, n_trials=n_trials, cv_folds=cv_folds)
@@ -1105,14 +1371,60 @@ def main():
             # Cross Validation
             st.divider()
             st.subheader("🔍 Cross-Validation")
-            if st.button("Run Cross-Validation"):
-                with st.spinner("Running CV..."):
-                    cv = core.get_cross_val_score(5)
-                    st.metric(f"Mean {cv['metric'].upper()}", f"{cv['mean']:.4f}")
-                    st.metric("Std", f"{cv['std']:.4f}")
-                    st.write("Fold Scores:", [f"{s:.4f}" for s in cv['scores']])
-                    if 'warning' in cv:
-                        st.warning(cv['warning'])
+            cv_col1, cv_col2 = st.columns(2)
+            
+            with cv_col1:
+                if st.button("Run Cross-Validation"):
+                    with st.spinner("Running CV..."):
+                        cv = core.get_cross_val_score(5)
+                        st.metric(f"Mean {cv['metric'].upper()}", f"{cv['mean']:.4f}")
+                        st.metric("Std", f"{cv['std']:.4f}")
+                        st.write("Fold Scores:", [f"{s:.4f}" for s in cv['scores']])
+                        if 'warning' in cv:
+                            st.warning(cv['warning'])
+            
+            with cv_col2:
+                if st.button("Run Nested Cross-Validation"):
+                    with st.spinner("Running Nested CV (this takes longer)..."):
+                        try:
+                            nested_cv = core.nested_cross_validate(outer_folds=5, inner_folds=3)
+                            st.success("Nested CV Complete!")
+                            for k, v in nested_cv.get('metrics', {}).items():
+                                st.metric(k.capitalize(), f"{v['mean']:.4f} ± {v['std']:.4f}")
+                        except Exception as e:
+                            report_error(f"Nested CV failed: {e}")
+
+            # Threshold Optimization (Classification only)
+            if core.problem_type == "classification":
+                st.divider()
+                st.subheader("🎯 Threshold Optimization")
+                
+                thresh_col1, thresh_col2 = st.columns(2)
+                with thresh_col1:
+                    thresh_metric = st.selectbox(
+                        "Optimize for",
+                        ["accuracy", "f1", "f1_macro", "precision", "recall", "balanced_accuracy"],
+                        format_func=lambda x: x.replace("_", " ").title()
+                    )
+                with thresh_col2:
+                    if st.button("Optimize Threshold"):
+                        with st.spinner("Optimizing threshold..."):
+                            try:
+                                result = core.optimize_threshold(thresh_metric)
+                                st.success(f"Best threshold: {result['best_threshold']:.3f}")
+                                st.metric(f"Training CV {thresh_metric.replace('_', ' ').title()}", f"{result['best_score']:.4f}")
+                                
+                                st.write("**Holdout metrics at the chosen threshold**")
+                                for k, v in result['predictions_at_best'].items():
+                                    st.metric(k.capitalize(), f"{v:.4f}")
+                                
+                                # Show threshold vs score plot
+                                df_thresh = pd.DataFrame(result['all_results'])
+                                fig = px.line(df_thresh, x='threshold', y='score', 
+                                    title=f"Threshold vs {thresh_metric.capitalize()}")
+                                st.plotly_chart(fig, use_container_width=True)
+                            except Exception as e:
+                                report_error(f"Threshold optimization failed: {e}")
 
             # Misclassified
             if core.problem_type == "classification":
@@ -1491,6 +1803,10 @@ def main():
                 st.metric("Flagged percentage", f"{result['anomaly_pct']:.2f}%")
                 df_to_csv_download(frame.loc[frame['is_anomaly']], 'anomaly_records.csv')
                 df_to_csv_download(frame, 'all_scored_records.csv')
+
+    with guarded_tab(tabs[12], 13):
+        render_experiment()
+
 
 if __name__ == "__main__":
     main()

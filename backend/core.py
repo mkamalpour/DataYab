@@ -542,6 +542,26 @@ class DataYabCore:
         self.feature_engineer.model = self.model
         return self.feature_engineer.get_permutation_importance(top_n, n_repeats)
 
+    def apply_variance_threshold(self, threshold: float = 0.001) -> Dict:
+        """Remove low-variance features (fit on train only)."""
+        return self.feature_engineer.apply_variance_threshold(threshold)
+
+    def apply_select_kbest(self, method: str = "anova", k: int = 60) -> Dict:
+        """Select top k features using univariate statistical tests (fit on train only)."""
+        return self.feature_engineer.apply_select_kbest(method, k)
+
+    def add_custom_transformer(self, name: str, transformer, columns: List[str]) -> Dict:
+        """Add a custom transformer for specific columns."""
+        return self.feature_engineer.add_custom_transformer(name, transformer, columns)
+
+    def remove_custom_transformers(self) -> Dict:
+        """Remove all custom transformers."""
+        return self.feature_engineer.remove_custom_transformers()
+
+    def get_selection_status(self) -> Dict:
+        """Get status of all feature selection/engineering steps."""
+        return self.feature_engineer.get_selection_status()
+
     # ==================== MODEL TRAINING ====================
 
     def train(
@@ -583,6 +603,18 @@ class DataYabCore:
 
     def get_misclassified_samples(self, max_samples: int = 20) -> pd.DataFrame:
         return self.model_evaluator.get_misclassified_samples(max_samples)
+
+    def optimize_threshold(self, metric: str = "accuracy") -> Dict:
+        """Optimize classification threshold on holdout set.
+        
+        Args:
+            metric: One of 'accuracy', 'f1', 'f1_macro', 'precision', 'recall', 'balanced_accuracy'
+        """
+        return self.model_evaluator.optimize_threshold(metric)
+
+    def nested_cross_validate(self, outer_folds: int = 5, inner_folds: int = 3) -> Dict:
+        """Perform nested cross-validation with full pipeline re-fit per outer fold."""
+        return self.model_evaluator.nested_cross_validate(outer_folds, inner_folds)
 
     # ==================== HYPERPARAMETER TUNING ====================
 
@@ -832,7 +864,9 @@ def _feature_edit(method):
 
 
 for _name in ("apply_selection", "select_features_manual", "restore_selection",
-              "apply_extraction", "restore_extraction", "apply_pca", "restore_from_pca"):
+              "apply_extraction", "restore_extraction", "apply_pca", "restore_from_pca",
+              "apply_variance_threshold", "apply_select_kbest", "add_custom_transformer",
+              "remove_custom_transformers"):
     setattr(DataYabCore, _name, _feature_edit(getattr(DataYabCore, _name)))
 
 

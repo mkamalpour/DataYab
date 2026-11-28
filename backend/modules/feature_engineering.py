@@ -1,21 +1,21 @@
 """Feature engineering module (selection, extraction, transformation)."""
 
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 import numpy as np
 import pandas as pd
 from sklearn.feature_selection import (
     mutual_info_classif, mutual_info_regression,
-    f_classif, f_regression, RFE
+    f_classif, f_regression, RFE, SelectKBest, VarianceThreshold
 )
 from sklearn.decomposition import PCA, TruncatedSVD
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import (
-    StandardScaler, MinMaxScaler, OrdinalEncoder
+    StandardScaler, MinMaxScaler, RobustScaler, PowerTransformer, OrdinalEncoder
 )
 from sklearn.impute import SimpleImputer
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
-from sklearn.base import clone
+from sklearn.base import clone, BaseEstimator, TransformerMixin
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.ensemble import (
     RandomForestClassifier, RandomForestRegressor
@@ -41,6 +41,7 @@ class FeatureEngineer:
         self._extraction_components = None
         self._scale = True
         self._scaler_type = "standard"
+        self._scaler = None  # Store fitted scaler
         self._selection_data_driven = False
         self.feature_names = []
         self.target_encoder = None
@@ -50,6 +51,13 @@ class FeatureEngineer:
         self.X_train = None
         self.X_test = None
         self._pca_components = None
+        
+        # Enhanced feature engineering state
+        self._variance_selector = None
+        self._kbest_selector = None
+        self._kbest_method = None
+        self._kbest_k = None
+        self._custom_transformers: List[tuple] = []  # (name, transformer, columns)
 
     def _require_split(self):
         if self._raw_train is None:
@@ -87,8 +95,8 @@ class FeatureEngineer:
             raise ValueError(f"Target column {target!r} does not exist.")
         if not isinstance(test_size, (int, float)) or not 0 < test_size < 1:
             raise ValueError("Test fraction must be between zero and one.")
-        if scaler_type not in ("standard", "minmax"):
-            raise ValueError("Scaler must be standard or minmax.")
+        if scaler_type not in ("standard", "minmax", "robust", "power"):
+            raise ValueError("Scaler must be standard, minmax, robust, or power.")
         if problem_type not in ("auto", "classification", "regression"):
             raise ValueError("Unknown problem type.")
 
@@ -176,6 +184,11 @@ class FeatureEngineer:
         self._selection_data_driven = False
         self._scale = bool(scale)
         self._scaler_type = scaler_type
+        self._scaler = None
+        self._variance_selector = None
+        self._kbest_selector = None
+        self._kbest_method = None
+        self._kbest_k = None
         self.y_train = yt
         self.y_test = yv
         self._split_signature = signature
@@ -200,10 +213,17 @@ class FeatureEngineer:
                     ("impute", SimpleImputer(strategy="median", keep_empty_features=True))
                 ]
                 if self._scale:
-                    steps.append((
-                        "scale",
-                        StandardScaler() if self._scaler_type == "standard" else MinMaxScaler()
-                    ))
+                    if self._scaler_type == "standard":
+                        scaler = StandardScaler()
+                    elif self._scaler_type == "minmax":
+                        scaler = MinMaxScaler()
+                    elif self._scaler_type == "robust":
+                        scaler = RobustScaler()
+                    elif self._scaler_type == "power":
+                        scaler = PowerTransformer(method="yeo-johnson")
+                    else:
+                        scaler = StandardScaler()
+                    steps.append(("scale", scaler))
             else:
                 steps = [
                     ("impute", SimpleImputer(
@@ -214,6 +234,12 @@ class FeatureEngineer:
                     )),
                 ]
             transformers.append((f"column_{i}", Pipeline(steps), [col]))
+        
+        # Add custom transformers if any
+        for name, transformer, columns in self._custom_transformers:
+            if any(c in names for c in columns):
+                transformers.append((name, transformer, columns))
+        
         return ColumnTransformer(
             transformers, remainder="drop", verbose_feature_names_out=False
         )
@@ -235,7 +261,27 @@ class FeatureEngineer:
         prep = self._preprocessor()
         self._raw_train_transformed = prep.fit_transform(self._raw_train)
         self._raw_test_transformed = prep.transform(self._raw_test)
-        self.feature_names = list(self._selected_input_names)
+        
+        # Get feature names after preprocessing (including custom transformers)
+        # For ColumnTransformer, we need to get feature names from the transformers
+        try:
+            self.feature_names = list(prep.get_feature_names_out())
+        except:
+            self.feature_names = list(self._selected_input_names)
+
+        # Apply variance threshold if set
+        if self._variance_selector is not None:
+            self._raw_train_transformed = self._variance_selector.fit_transform(self._raw_train_transformed)
+            self._raw_test_transformed = self._variance_selector.transform(self._raw_test_transformed)
+            if hasattr(self._variance_selector, 'get_support'):
+                self.feature_names = [self.feature_names[i] for i in self._variance_selector.get_support(indices=True)]
+
+        # Apply SelectKBest if set
+        if self._kbest_selector is not None:
+            self._raw_train_transformed = self._kbest_selector.fit_transform(self._raw_train_transformed, self.y_train)
+            self._raw_test_transformed = self._kbest_selector.transform(self._raw_test_transformed)
+            if hasattr(self._kbest_selector, 'get_support'):
+                self.feature_names = [self.feature_names[i] for i in self._kbest_selector.get_support(indices=True)]
 
         transformer = self._extraction_transformer()
         if transformer is None:
@@ -412,11 +458,142 @@ class FeatureEngineer:
         self._selection_data_driven = False
         self._extraction_method = None
         self._extraction_components = None
+        self._variance_selector = None
+        self._kbest_selector = None
+        self._kbest_method = None
+        self._kbest_k = None
+        self._custom_transformers = []
         self._refresh_feature_view()
         return {
             "success": True,
             "selected": list(self._selected_input_names),
             "total": len(self._selected_input_names),
+        }
+
+    # ==================== ADVANCED FEATURE SELECTION ====================
+
+    def apply_variance_threshold(self, threshold: float = 0.001):
+        """Remove low-variance features (fit on train only)."""
+        if self._raw_train is None:
+            raise ValueError("Split data first.")
+        if not isinstance(threshold, (int, float)) or threshold < 0:
+            raise ValueError("Threshold must be a non-negative number.")
+        
+        # Fit on raw training data (after preprocessing)
+        prep = self._preprocessor()
+        X_train_transformed = prep.fit_transform(self._raw_train)
+        
+        self._variance_selector = VarianceThreshold(threshold=threshold)
+        self._variance_selector.fit(X_train_transformed)
+        
+        # Update feature names
+        if hasattr(self._variance_selector, 'get_support'):
+            self.feature_names = [self._selected_input_names[i] for i in self._variance_selector.get_support(indices=True)]
+        
+        self._refresh_feature_view()
+        
+        return {
+            "success": True,
+            "method": "variance_threshold",
+            "threshold": threshold,
+            "features_removed": len(self._selected_input_names) - len(self.feature_names),
+            "features_remaining": len(self.feature_names),
+        }
+
+    def apply_select_kbest(self, method: str = "anova", k: int = 60):
+        """Select top k features using univariate statistical tests (fit on train only)."""
+        if self._raw_train is None:
+            raise ValueError("Split data first.")
+        
+        method = str(method).lower()
+        if method not in ("anova", "mutual_info"):
+            raise ValueError("Methods: anova, mutual_info.")
+        if not isinstance(k, int) or k < 1:
+            raise ValueError("k must be a positive integer.")
+        
+        # Fit on raw training data (after preprocessing)
+        prep = self._preprocessor()
+        X_train_transformed = prep.fit_transform(self._raw_train)
+        
+        if method == "anova":
+            score_func = f_classif if self.problem_type == "classification" else f_regression
+        else:
+            score_func = mutual_info_classif if self.problem_type == "classification" else mutual_info_regression
+        
+        self._kbest_selector = SelectKBest(score_func=score_func, k=min(k, X_train_transformed.shape[1]))
+        self._kbest_selector.fit(X_train_transformed, self.y_train)
+        self._kbest_method = method
+        self._kbest_k = k
+        
+        # Update feature names
+        if hasattr(self._kbest_selector, 'get_support'):
+            self.feature_names = [self._selected_input_names[i] for i in self._kbest_selector.get_support(indices=True)]
+        
+        self._refresh_feature_view()
+        
+        return {
+            "success": True,
+            "method": f"select_kbest_{method}",
+            "k": k,
+            "features_removed": len(self._selected_input_names) - len(self.feature_names),
+            "features_remaining": len(self.feature_names),
+        }
+
+    def add_custom_transformer(self, name: str, transformer, columns: List[str]):
+        """Add a custom transformer for specific columns (e.g., custom feature engineering)."""
+        if self._raw_train is None:
+            raise ValueError("Split data first.")
+        
+        # Validate columns exist
+        for col in columns:
+            if col not in self._all_input_names:
+                raise ValueError(f"Column {col} not found in dataset.")
+        
+        # Check transformer is valid
+        if not hasattr(transformer, 'fit') or not hasattr(transformer, 'transform'):
+            raise ValueError("Transformer must have fit and transform methods.")
+        
+        self._custom_transformers.append((name, transformer, columns))
+        
+        # Reset variance and kbest selectors since feature space changed
+        self._variance_selector = None
+        self._kbest_selector = None
+        self._kbest_method = None
+        self._kbest_k = None
+        
+        self._refresh_feature_view()
+        
+        return {
+            "success": True,
+            "transformer": name,
+            "columns": columns,
+            "total_custom_transformers": len(self._custom_transformers),
+        }
+
+    def remove_custom_transformers(self):
+        """Remove all custom transformers."""
+        self._custom_transformers = []
+        self._refresh_feature_view()
+        return {"success": True, "message": "All custom transformers removed."}
+
+    def get_selection_status(self):
+        """Get status of all feature selection/engineering steps."""
+        return {
+            "total_original": len(self._all_input_names),
+            "selected_after_manual": len(self._selected_input_names),
+            "variance_threshold": self._variance_selector is not None,
+            "kbest": {
+                "enabled": self._kbest_selector is not None,
+                "method": self._kbest_method,
+                "k": self._kbest_k,
+            },
+            "extraction": {
+                "method": self._extraction_method,
+                "components": self._extraction_components,
+            },
+            "custom_transformers": len(self._custom_transformers),
+            "final_features": len(self.feature_names),
+            "feature_names": self.feature_names,
         }
 
     # ==================== FEATURE EXTRACTION ====================

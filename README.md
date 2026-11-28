@@ -61,6 +61,17 @@ python tools/clean_dataset.py "path/to/Training Dataset.arff" --target Result --
 4. **Feature selection** (choose which original columns feed the model) and **feature extraction** (build components from them) are separate stages. Selection offers Random Forest importance, mutual information, ANOVA F-test, correlation with the target, recursive feature elimination, a constant-column filter, and a manual column list. Extraction offers PCA, Truncated SVD, and LDA (classification only). Selection resets extraction; extraction leaves the selected columns intact. Data and feature changes clear outdated models.
 5. Evaluate holdout metrics and charts, then predict from raw inputs. Desktop mode also supports batch CSV prediction and model import/export.
 
+## Reproducible experiments (Streamlit)
+
+Open **Experiments** and upload one CSV or several CSVs with matching columns. Review the file order, choose the target and task, and exclude identifiers or other columns unavailable at prediction time. Model choices include linear or logistic regression, random forest, extra trees, and the task-specific estimators available in your environment.
+
+- **Random holdout** reserves 20% of labeled rows. Classification uses stratified splits. Optional feature-count tuning uses inner cross-validation on training rows only.
+- **Final file holdout** reserves the last file in the displayed order. Arrange periodic files oldest to newest. Each validation fold fits on earlier files and scores the next file. With five yearly files, choose up to three folds.
+- **Heart failure recipe** derives features from a compatible raw table. Quantiles and scaling statistics are fitted on training rows at each split. Leave the recipe off for already-derived columns.
+- Review fold scores, the reserved holdout metrics, and model feature rankings. Download predictions with their source filenames and combined row numbers.
+
+For multi-output tables, run each target separately and exclude companion outcomes that will be unavailable at prediction time.
+
 ## Advanced Analytics (Streamlit)
 
 The Streamlit UI includes dedicated tabs for:
