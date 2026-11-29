@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from backend.modules.experiment import combine_csv_files, run_experiment
+from backend.modules.experiment import combine_csv_files, predict_experiment, run_experiment
 from backend.modules.heart_failure_features import HeartFailureFeatures, _REQUIRED
 
 
@@ -53,6 +53,35 @@ def test_heart_failure_aggregates_are_learned_from_fit_rows():
     assert derived["very_high_ntprobnp"].iloc[0] == 1
     assert derived["bp_skew"].iloc[0] > 70
     assert frame.shape[1] == len(_REQUIRED)
+
+
+def test_model_comparison_and_temporal_tuning_ignore_holdout_targets():
+    frame = pd.DataFrame({"x": np.arange(100, dtype=float), "y": 3 * np.arange(100, dtype=float)})
+    sources = np.repeat(["2011", "2012", "2013", "2014", "2015"], 20)
+    settings = dict(target="y", task="regression", model=["Linear", "Decision Tree"],
+                    holdout="final_file", folds=3, search="random", explain=True)
+    result = run_experiment(frame, sources, **settings)
+    changed = frame.copy()
+    changed.loc[sources == "2015", "y"] += 500
+    shifted = run_experiment(changed, sources, **settings)
+    pd.testing.assert_frame_equal(result["leaderboard"], shifted["leaderboard"])
+    assert result["winner"] == "Linear"
+    assert result["summary"]["RMSE"] < shifted["summary"]["RMSE"]
+    assert not result["dependence"].empty
+    scored = predict_experiment(result["artifact"], frame.loc[sources == "2015"])
+    np.testing.assert_allclose(scored["Predicted"], result["predictions"]["Predicted"])
+
+
+def test_binary_threshold_predictions_preserve_original_class_labels():
+    x = np.arange(100)
+    frame = pd.DataFrame({"x": x, "y": np.where(x < 50, "low", "raised")})
+    result = run_experiment(frame, ["table"] * len(frame), target="y", task="classification",
+                            model="Linear", holdout="random", folds=3, tune_threshold=True)
+    predictions = result["predictions"]
+    assert result["positive_class"] == "raised"
+    assert "ROC AUC" in result["summary"]
+    np.testing.assert_array_equal(predictions["Predicted"],
+                                  np.where(predictions["Probability (raised)"] >= result["threshold"], "raised", "low"))
 
 
 

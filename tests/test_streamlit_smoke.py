@@ -30,7 +30,7 @@ def test_workbench_states_render(state):
         app.session_state["model_trained"] = state == "trained"
     app.run(timeout=20)
     assert not app.exception
-    assert len(app.tabs) >= 12
+    assert [tab.label for tab in app.tabs] == ["Data", "Experiments", "Modeling", "Predict", "Advanced analytics"]
 
 
 def test_advanced_buttons_compute_and_persist_results():
@@ -52,3 +52,17 @@ def test_advanced_buttons_compute_and_persist_results():
         assert not app.exception
         assert not app.error
         assert key in app.session_state
+
+
+def test_experiment_uses_working_table_and_renders_a_report():
+    core = DataYabCore()
+    core._set_dataset(pd.DataFrame({"x": np.arange(50), "outcome": np.arange(50) * 1.5}))
+    app = AppTest.from_file(str(APP))
+    app.session_state["core"] = core
+    app.run(timeout=20)
+    app.checkbox(key="experiment_working_table").check().run(timeout=20)
+    app.selectbox(key="experiment_task").select("regression").run(timeout=20)
+    app.button(key="experiment_run").click().run(timeout=30)
+    assert not app.exception
+    assert not app.error, [error.value for error in app.error]
+    assert app.session_state["experiment_output"][1]["summary"]["RMSE"] < 1e-8

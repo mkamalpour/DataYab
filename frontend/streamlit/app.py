@@ -18,6 +18,7 @@ import sys
 import hashlib
 import tempfile
 from contextlib import contextmanager
+from zipfile import ZIP_DEFLATED, ZipFile
 
 # Add backend to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -335,7 +336,7 @@ def report_error(message):
 
 
 @contextmanager
-def guarded_tab(tab, number):
+def guarded_tab(tab):
     with tab:
         try:
             yield
@@ -363,31 +364,47 @@ def prepare_export(core, kind, key):
 
 
 # ==================== MAIN APP ====================
-def render_experiment():
-    from backend.modules.experiment import combine_csv_files, experiment_models, run_experiment
+def render_experiment(core):
+    from backend.modules.experiment import (
+        combine_csv_files, experiment_models, experiment_search_methods, predict_experiment, run_experiment,
+    )
 
     st.header("Experiments")
     st.write("Fit a classification or regression model and evaluate it on reserved rows.")
-    uploads = st.file_uploader(
+    use_working_table = core.df is not None and st.checkbox(
+        "Use the working table from Data", key="experiment_working_table"
+    )
+    uploads = [] if use_working_table else st.file_uploader(
         "Upload one or more CSV files",
         type=["csv"],
         accept_multiple_files=True,
         key="experiment_uploads",
         help="Files must contain the same columns. To test on the newest file, place it last.",
     )
-    if not uploads:
+    if not uploads and not use_working_table:
         for key in ("experiment_input", "experiment_output"):
             st.session_state.pop(key, None)
         st.info("Upload a CSV to get started. Use multiple files for a final-file holdout.")
         return
 
-    files = [(upload.name, upload.getvalue()) for upload in uploads]
-    token = tuple((name, hashlib.sha256(content).hexdigest()) for name, content in files)
+    if use_working_table:
+        digest = hashlib.sha256(pd.util.hash_pandas_object(core.df).to_numpy().tobytes()).hexdigest()
+        token = ("working table", digest, tuple(core.df.columns), tuple(map(str, core.df.dtypes)))
+        files = [("Working table", b"")]
+    else:
+        if len(uploads) > 1 and st.checkbox("Order files by filename", key="experiment_sort_files", value=True):
+            uploads = sorted(uploads, key=lambda file: file.name.casefold())
+        files = [(upload.name, upload.getvalue()) for upload in uploads]
+        token = tuple((name, hashlib.sha256(content).hexdigest()) for name, content in files)
     cached = st.session_state.get("experiment_input")
     if cached is None or cached[0] != token:
         st.session_state.pop("experiment_output", None)
         try:
-            frame, groups = combine_csv_files(uploads)
+            if use_working_table:
+                frame = core.df.copy()
+                groups = pd.Series("Working table", index=range(len(frame)))
+            else:
+                frame, groups = combine_csv_files(uploads)
         except (ValueError, TypeError) as error:
             st.error(str(error))
             return
@@ -407,7 +424,11 @@ def render_experiment():
     target_column, task_column, model_column = st.columns(3)
     target = target_column.selectbox("Target", frame.columns, index=len(frame.columns) - 1, key="experiment_target")
     task = task_column.selectbox("Task", ["classification", "regression"], format_func=str.title, key="experiment_task")
-    model = model_column.selectbox("Model", experiment_models(task), key="experiment_model")
+    models = model_column.multiselect(
+        "Models to compare", experiment_models(task), default=["Linear"],
+        key=f"experiment_models_{task}",
+        help="Models use the same validation folds. The highest-ranked model is evaluated on the holdout.",
+    )
     split_column, folds_column = st.columns([2, 1])
     strategies = ["random", "final_file"] if len(files) >= 4 else ["random"]
     split_labels = {"random": "Random holdout", "final_file": "Final file holdout"}
@@ -444,20 +465,41 @@ def render_experiment():
         help="Exclude any columns unavailable at prediction time, including other measured outcomes.",
     )
     tune_features = False
-    if holdout == "random":
-        tune_features = st.checkbox(
-            "Tune feature count",
-            key="experiment_tune_features",
-            help="Choose how many features to keep using an inner cross-validation search.",
-        )
-    settings = (token, target, task, model, holdout, folds, recipe, tuple(excluded), tune_features)
-    if st.button("Run experiment", type="primary", key="experiment_run"):
+    search = None
+    if holdout == "random" or task == "regression":
+        with st.expander("Tuning options"):
+            tune_features = st.checkbox(
+                "Tune feature count", key="experiment_tune_features",
+                help="Choose how many features to keep using an inner cross-validation search.",
+            )
+            methods = experiment_search_methods()
+            search = st.selectbox(
+                "Hyperparameter search", list(methods), key="experiment_search",
+                format_func=methods.__getitem__,
+                help="Search model-specific settings within each training fold. Grid search can take longer.",
+            )
+            if holdout == "final_file":
+                st.caption("Tuning uses expanding windows within the training rows. Keep rows ordered by time inside each file.")
+    explain = st.checkbox("Explain holdout predictions", value=True, key="experiment_explain")
+    local_explanations = explain and task == "regression" and len(frame.columns) - len(excluded) <= 33 and st.checkbox(
+        "Estimate local Shapley contributions", key="experiment_shapley",
+        help="Explain up to 12 holdout predictions by sampling feature orders and training reference rows.",
+    )
+    tune_threshold = task == "classification" and frame[target].nunique() == 2 and st.checkbox(
+        "Tune the binary decision threshold", key="experiment_threshold",
+        help="Choose a cutoff for the second class using predictions from the validation folds."
+    )
+    settings = (token, target, task, tuple(models), holdout, folds, recipe, tuple(excluded),
+                tune_features, explain, search, tune_threshold, local_explanations)
+    if st.button("Run experiment", type="primary", key="experiment_run", disabled=not models):
         st.session_state.pop("experiment_output", None)
         with st.spinner("Fitting the model and evaluating folds…"):
             try:
                 result = run_experiment(
-                    frame.drop(columns=excluded), groups, target=target, task=task, model=model,
+                    frame.drop(columns=excluded), groups, target=target, task=task, model=models,
                     holdout=holdout, folds=folds, recipe=recipe, tune_features=tune_features,
+                    explain=explain, search=search, tune_threshold=tune_threshold,
+                    local_explanations=local_explanations,
                 )
             except (ValueError, TypeError) as error:
                 st.error(str(error))
@@ -468,7 +510,14 @@ def render_experiment():
     if output is None or output[0] != settings:
         return
     result = output[1]
-    st.subheader("Holdout results")
+    st.subheader("Model comparison")
+    st.dataframe(result["leaderboard"], hide_index=True, use_container_width=True)
+    st.subheader(f"Holdout results · {result['winner']}")
+    if result["threshold"] is not None:
+        st.caption(f"Cutoff for class {result['positive_class']} · {result['threshold']:.2f}")
+    if result["best_parameters"]:
+        with st.expander("Chosen parameters"):
+            st.json(result["best_parameters"])
     summary = pd.DataFrame(
         [(name, format_metric(value) if isinstance(value, float) else str(value))
          for name, value in result["summary"].items()],
@@ -492,9 +541,47 @@ def render_experiment():
             hide_index=True,
             use_container_width=True,
         )
-    if result.get("feature_ranks") is not None:
+    if search and not result["parameter_search"].empty:
+        with st.expander("Hyperparameter search results"):
+            table = result["parameter_search"]
+            if "selectkbest__k" in table:
+                table = table.astype({"selectkbest__k": "string"})
+            st.dataframe(table, hide_index=True, use_container_width=True)
+    if not result["feature_ranks"].empty:
         st.subheader("Final model feature ranks")
         st.dataframe(result["feature_ranks"], hide_index=True, use_container_width=True)
+    if not result["permutation"].empty:
+        st.subheader("Permutation feature importance")
+        st.caption("Measures how shuffling one predictor changes balanced accuracy or increases RMSE.")
+        st.dataframe(result["permutation"], hide_index=True, use_container_width=True)
+    if not result["dependence"].empty:
+        with st.expander("Partial dependence and individual prediction curves"):
+            dependence = result["dependence"]
+            feature = st.selectbox("Predictor to explore", dependence["Predictor"].unique(),
+                                   key="experiment_dependence")
+            profiles = dependence.loc[dependence["Predictor"] == feature]
+            traces = result["individual_effects"]
+            figure = go.Figure()
+            for _, trace in traces.loc[traces["Predictor"] == feature].groupby("Combined row"):
+                figure.add_scatter(x=trace["Value"], y=trace["Prediction"], mode="lines",
+                                   line={"color": "rgba(130,130,150,0.25)"}, showlegend=False)
+            figure.add_scatter(x=profiles["Value"], y=profiles["Mean prediction"], mode="lines",
+                               name="Mean prediction", line={"width": 4})
+            figure.update_layout(xaxis_title=feature, yaxis_title="Predicted outcome")
+            st.plotly_chart(figure, use_container_width=True, key="experiment_dependence_chart")
+    if result["surrogate"] is not None:
+        with st.expander("Surrogate decision tree"):
+            surrogate = result["surrogate"]
+            st.metric("Holdout R² against the fitted model", format_metric(surrogate["R² against model predictions"]))
+            st.code(surrogate["Rules"], language=None)
+    if not result["shapley"].empty:
+        with st.expander("Local Shapley contributions"):
+            attribution = result["shapley"]
+            row = st.selectbox("Combined dataset row", attribution["Combined row"].unique(), key="experiment_shapley_row")
+            contribution = attribution.loc[attribution["Combined row"] == row]
+            st.caption(f"Baseline {contribution['Baseline'].iloc[0]:.4g} · prediction {contribution['Prediction'].iloc[0]:.4g}")
+            figure = px.bar(contribution.sort_values("Contribution"), x="Contribution", y="Predictor", orientation="h")
+            st.plotly_chart(figure, use_container_width=True, key="experiment_shapley_chart")
     st.subheader("Holdout predictions")
     predictions = result["predictions"]
     if task == "classification":
@@ -513,6 +600,9 @@ def render_experiment():
         figure.add_shape(type="line", x0=low, y0=low, x1=high, y1=high, line={"dash": "dash", "color": "gray"})
         figure.update_layout(height=400)
         st.plotly_chart(figure, use_container_width=True, key="experiment_scatter")
+        residuals = plotly_scatter(sample, "Predicted", "Residual")
+        residuals.add_hline(y=0, line_dash="dash")
+        st.plotly_chart(residuals, use_container_width=True, key="experiment_residual")
         if len(sample) < len(predictions):
             st.caption(f"Chart shows {len(sample):,} sampled holdout rows.")
     st.dataframe(predictions, hide_index=True, use_container_width=True)
@@ -523,6 +613,46 @@ def render_experiment():
         mime="text/csv",
         key="experiment_download",
     )
+    archive = io.BytesIO()
+    with ZipFile(archive, "w", compression=ZIP_DEFLATED) as report:
+        report.writestr("settings.json", json.dumps({
+            "files": [name for name, _ in files], "target": target, "task": task,
+            "models": models, "winner": result["winner"], "holdout": holdout,
+            "folds": folds, "recipe": recipe, "excluded_predictors": excluded,
+            "tune_features": tune_features, "search": search, "explain": explain,
+            "local_explanations": local_explanations,
+            "threshold": result["threshold"], "positive_class": result["positive_class"],
+            "best_parameters": result["best_parameters"],
+        }, default=str, indent=2))
+        report.writestr("holdout_metrics.csv", pd.Series(result["summary"], name="Value").to_csv())
+        for table in ("leaderboard", "folds", "feature_search", "parameter_search", "feature_ranks", "permutation",
+                      "dependence", "individual_effects", "shapley", "predictions"):
+            if not result[table].empty:
+                report.writestr(f"{table}.csv", result[table].to_csv(index=False))
+        if result["surrogate"] is not None:
+            surrogate = result["surrogate"]
+            report.writestr("surrogate.txt", f"Holdout R²: {surrogate['R² against model predictions']}\n\n{surrogate['Rules']}")
+    st.download_button("Download experiment report", archive.getvalue(), "datayab_experiment.zip",
+                       mime="application/zip", key="experiment_report")
+    with st.expander(f"Predict new rows with {result['winner']}"):
+        st.caption("Required predictors · " + ", ".join(map(str, result["artifact"][1])))
+        batch = st.file_uploader("Upload a prediction CSV", type=["csv"], key="experiment_batch_upload")
+        if batch is not None:
+            batch_token = hashlib.sha256(batch.getvalue()).hexdigest()
+            if st.button("Predict CSV", key="experiment_batch_predict"):
+                st.session_state.pop("experiment_batch_result", None)
+                try:
+                    batch_frame, _ = combine_csv_files([batch])
+                    scored = predict_experiment(result["artifact"], batch_frame)
+                    st.session_state.experiment_batch_result = (settings, batch_token, scored)
+                except (ValueError, TypeError) as error:
+                    st.error(str(error))
+            saved = st.session_state.get("experiment_batch_result")
+            if saved is not None and saved[:2] == (settings, batch_token):
+                scored = saved[2]
+                st.dataframe(scored, hide_index=True, use_container_width=True)
+                st.download_button("Download batch predictions", scored.to_csv(index=False),
+                                   "datayab_batch_predictions.csv", "text/csv", key="experiment_batch_download")
 
 
 def main():
@@ -590,24 +720,12 @@ def main():
             prepare_export(core, 'report', 'sidebar_report')
 
     # Main tabs
-    tabs = st.tabs([
-        "📁 Upload Data",
-        "📊 Explore",
-        "🔧 Clean Data",
-        "🎯 Features",
-        "🤖 Train Model",
-        "📈 Evaluate",
-        "🔮 Predict",
-        "💡 Insights",
-        "✅ Validation",
-        "📈 Time Series",
-        "🎯 Clustering",
-        "⚠️ Anomaly Detection",
-        "Experiments",
-    ])
+    data, experiments, modeling, predict, analytics = st.tabs(
+        ["Data", "Experiments", "Modeling", "Predict", "Advanced analytics"]
+    )
 
     # ==================== TAB 1: UPLOAD DATA ====================
-    with guarded_tab(tabs[0], 1):
+    with guarded_tab(data):
         st.header("📁 Upload Dataset")
 
         uploaded_file = st.file_uploader(
@@ -661,7 +779,7 @@ def main():
                     report_error(result["message"])
 
     # ==================== TAB 2: EXPLORE ====================
-    with guarded_tab(tabs[1], 2):
+    with guarded_tab(data):
         if not st.session_state.data_loaded:
             st.warning("Please upload a dataset first.")
         else:
@@ -756,7 +874,7 @@ def main():
                     st.dataframe(vc_df, use_container_width=True)
 
     # ==================== TAB 3: CLEAN DATA ====================
-    with guarded_tab(tabs[2], 3):
+    with guarded_tab(data):
         if not st.session_state.data_loaded:
             st.warning("Please upload a dataset first.")
         else:
@@ -851,7 +969,7 @@ def main():
                         st.rerun()
 
     # ==================== TAB 4: FEATURES ====================
-    with guarded_tab(tabs[3], 4):
+    with guarded_tab(modeling):
         if not st.session_state.data_loaded:
             st.warning("Please upload a dataset first.")
         elif not st.session_state.split_done:
@@ -1068,7 +1186,7 @@ def main():
                         st.dataframe(perm_df, use_container_width=True)
 
     # ==================== TAB 5: TRAIN MODEL ====================
-    with guarded_tab(tabs[4], 5):
+    with guarded_tab(modeling):
         if not st.session_state.data_loaded:
             st.warning("Please upload a dataset first.")
         else:
@@ -1252,7 +1370,7 @@ def main():
                 st.info("Train at least 2 models to create a stacked model.")
 
     # ==================== TAB 6: EVALUATE ====================
-    with guarded_tab(tabs[5], 6):
+    with guarded_tab(modeling):
         if not st.session_state.model_trained:
             st.warning("Please train a model first.")
         elif core.feature_engineer._raw_test is None:
@@ -1438,7 +1556,7 @@ def main():
                     st.success("No misclassified samples!")
 
     # ==================== TAB 7: PREDICT ====================
-    with guarded_tab(tabs[6], 7):
+    with guarded_tab(predict):
         if not st.session_state.model_trained:
             st.warning("Please train a model first.")
         else:
@@ -1541,7 +1659,7 @@ def main():
                             df_to_csv_download(result_df, "batch_predictions.csv")
 
     # ==================== TAB 8: INSIGHTS ====================
-    with guarded_tab(tabs[7], 8):
+    with guarded_tab(data):
         if not st.session_state.data_loaded:
             st.warning("Please upload a dataset first.")
         else:
@@ -1597,7 +1715,7 @@ def main():
                     st.json(card)
 
     # ==================== TAB 9: VALIDATION ====================
-    with guarded_tab(tabs[8], 9):
+    with guarded_tab(data):
         if not st.session_state.data_loaded:
             st.warning("Please upload a dataset first.")
         else:
@@ -1684,7 +1802,7 @@ def main():
                     report_error(str(error))
 
     # ==================== ADVANCED ANALYTICS ====================
-    with guarded_tab(tabs[9], 10):
+    with guarded_tab(analytics):
         st.header("Time Series")
         st.caption("Analysis uses a separate copy sorted by time. Use unique, regularly spaced dates. Forecasts have not been validated on a time-ordered holdout.")
         if core.df is None:
@@ -1741,7 +1859,7 @@ def main():
                     st.json({k: v for k, v in result.items() if k not in ('table', 'decomposition')})
                     st.caption("ADF p < 0.05 provides evidence against a unit root, not proof of forecast accuracy.")
 
-    with guarded_tab(tabs[10], 11):
+    with guarded_tab(analytics):
         st.header("Clustering")
         st.caption("Numeric inputs are standardized; rows with missing inputs are excluded. Cluster numbers are arbitrary labels; DBSCAN uses -1 for noise. Working data is preserved.")
         if core.df is None:
@@ -1774,7 +1892,7 @@ def main():
                 st.json({k: v for k, v in result.items() if k not in ('result_df', 'labels', 'probabilities', 'covariances')})
                 df_to_csv_download(frame, 'cluster_assignments.csv')
 
-    with guarded_tab(tabs[11], 12):
+    with guarded_tab(analytics):
         st.header("Anomaly Detection")
         st.caption("Flags are prompts for investigation. Incomplete rows are excluded and the working table stays intact. Z-score and IQR flag a row when any selected feature is unusual.")
         if core.df is None:
@@ -1804,8 +1922,8 @@ def main():
                 df_to_csv_download(frame.loc[frame['is_anomaly']], 'anomaly_records.csv')
                 df_to_csv_download(frame, 'all_scored_records.csv')
 
-    with guarded_tab(tabs[12], 13):
-        render_experiment()
+    with guarded_tab(experiments):
+        render_experiment(core)
 
 
 if __name__ == "__main__":

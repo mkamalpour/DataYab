@@ -14,7 +14,7 @@ Open a CSV or Excel table and inspect the column types and missing values before
 Assigned environment: **base**. From this repository folder in PowerShell:
 
 ```powershell
-python app.py --streamlit
+& 'G:\AnaConda\install\python.exe' app.py --streamlit
 ```
 
 The launcher uses your active Python interpreter. Activate a compatible
@@ -63,14 +63,21 @@ python tools/clean_dataset.py "path/to/Training Dataset.arff" --target Result --
 
 ## Reproducible experiments (Streamlit)
 
-Open **Experiments** and upload one CSV or several CSVs with matching columns. Review the file order, choose the target and task, and exclude identifiers or other columns unavailable at prediction time. Model choices include linear or logistic regression, random forest, extra trees, and the task-specific estimators available in your environment.
+Streamlit has five workspaces. **Data** covers upload, exploration, cleaning, insights, and validation. **Experiments** runs repeatable classification and regression studies. **Modeling** provides hands-on feature engineering, training, and evaluation. Use **Predict** for models trained or imported there. **Advanced analytics** covers time series, clustering, and anomaly detection.
+
+Open **Experiments** and use the current Data working table, upload one CSV, or upload several CSVs with matching columns. Confirm file order, select a target, and exclude columns unavailable at prediction time. Choose one or more models. The leaderboard uses identical validation splits and ranks by mean balanced accuracy for classification or mean RMSE for regression. The winner alone is evaluated on the reserved holdout.
 
 - **Random holdout** reserves 20% of labeled rows. Classification uses stratified splits. Optional feature-count tuning uses inner cross-validation on training rows only.
-- **Final file holdout** reserves the last file in the displayed order. Arrange periodic files oldest to newest. Each validation fold fits on earlier files and scores the next file. With five yearly files, choose up to three folds.
+- **Final file holdout** reserves the last file in the displayed order. Arrange periodic files oldest to newest. Each validation fold fits on earlier files and scores the next file. With five yearly files, choose up to three folds. For regression, nested search uses expanding windows inside the training partition. Keep rows in chronological order within each file.
 - **Heart failure recipe** derives features from a compatible raw table. Quantiles and scaling statistics are fitted on training rows at each split. Leave the recipe off for already-derived columns.
-- Review fold scores, the reserved holdout metrics, and model feature rankings. Download predictions with their source filenames and combined row numbers.
+- Optional binary threshold tuning uses validation-fold probabilities. The cutoff and positive class appear in the report.
+- Grid and random searches are built in. Bayesian search is available when Optuna is installed.
+- Review fold scores, holdout metrics, residuals, and permutation importance. Regression explanations also include partial dependence, individual prediction curves, a surrogate tree with fidelity, and optional sampled local Shapley contributions.
+- Download a single report ZIP with settings and results, or export holdout predictions as CSV. Score a new CSV with the fitted winner from the same experiment.
 
 For multi-output tables, run each target separately and exclude companion outcomes that will be unavailable at prediction time.
+
+See the [project memory](docs/PROJECT_MEMORY.md) for the environment and general workflow decisions.
 
 ## Advanced Analytics (Streamlit)
 

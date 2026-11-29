@@ -95,7 +95,7 @@ def test_invalid_action_is_logged_and_other_tabs_stay_available():
     app.run(timeout=30)
     next(button for button in app.button if button.label.endswith("Split & Train")).click().run(timeout=30)
     assert not app.exception and app.error
-    assert len(app.tabs) >= 12
+    assert len(app.tabs) == 5
 
 
 def test_imported_model_card_does_not_require_training_data(tmp_path):
