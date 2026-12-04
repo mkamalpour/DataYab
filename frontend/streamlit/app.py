@@ -664,7 +664,7 @@ def main():
     current_table = (id(core.df), getattr(core, "_data_revision", 0), id(core.model))
     if st.session_state.get('_analysis_table') != current_table:
         for key in list(st.session_state):
-            if key.endswith('_data') or key in ('ts_result', 'cluster_result', 'anomaly_result'):
+            if key.endswith('_data') or key in ('ts_result', 'cluster_result', 'cluster_comparison', 'anomaly_result'):
                 del st.session_state[key]
         st.session_state._analysis_table = current_table
 
@@ -707,7 +707,7 @@ def main():
             if core.data_loader.df is not None:
                 core.reset_to_original()
                 for key in list(st.session_state):
-                    if key.endswith("_data") or key in ("ts_result", "cluster_result", "anomaly_result"):
+                    if key.endswith("_data") or key in ("ts_result", "cluster_result", "cluster_comparison", "anomaly_result"):
                         del st.session_state[key]
                 st.session_state.data_loaded = True
                 st.session_state.split_done = False
@@ -748,7 +748,7 @@ def main():
                     core.file_path = uploaded_file.name
                     st.session_state.loaded_upload_token = upload_token
                     for export_key in list(st.session_state):
-                        if export_key.endswith('_data') or export_key in ('ts_result', 'cluster_result', 'anomaly_result'):
+                        if export_key.endswith('_data') or export_key in ('ts_result', 'cluster_result', 'cluster_comparison', 'anomaly_result'):
                             del st.session_state[export_key]
                     st.session_state.data_loaded = True
                     st.session_state.split_done = False
@@ -1861,36 +1861,79 @@ def main():
 
     with guarded_tab(analytics):
         st.header("Clustering")
-        st.caption("Numeric inputs are standardized; rows with missing inputs are excluded. Cluster numbers are arbitrary labels; DBSCAN uses -1 for noise. Working data is preserved.")
+        st.caption(
+            "Clustering uses numeric features and excludes incomplete rows. DBSCAN labels noise as -1 "
+            "and scores its assigned rows only. Silhouette uses at most 2,000 rows."
+        )
         if core.df is None:
             st.info("Upload a dataset first.")
         else:
             numeric = core.df.select_dtypes(include=np.number).columns.tolist()
             features = st.multiselect("Clustering features", numeric, default=numeric[:5])
             method = st.selectbox("Clustering method", ["K-Means", "DBSCAN", "Hierarchical", "Gaussian mixture"])
-            count = st.number_input("Number of clusters", 2, 30, 3)
-            eps = st.number_input("DBSCAN epsilon", .01, 100., .5)
-            minimum = st.number_input("DBSCAN minimum samples", 2, 1000, 5)
-            if st.button("Run clustering"):
+            scaling_options = {"Standard": "standard", "Min–Max": "minmax", "Robust": "robust"}
+            scaling = scaling_options[st.selectbox("Clustering scaling", list(scaling_options))]
+            count = int(st.number_input("Number of clusters", 2, 30, 3))
+            with st.expander("DBSCAN and hierarchical settings"):
+                eps = st.number_input("DBSCAN epsilon", .01, 100., .5, step=.01)
+                minimum = int(st.number_input("DBSCAN minimum samples", 2, 1000, 5))
+                linkage = st.selectbox("Hierarchical linkage", ["ward", "average", "complete", "single"])
+            aa = core.advanced_analytics
+            run_col, compare_col = st.columns(2)
+            if run_col.button("Run clustering", disabled=not features):
                 try:
-                    if not features: raise ValueError("Select numeric features first.")
-                    if not np.isfinite(core.df[features].dropna()).all().all(): raise ValueError("Clean infinite values first.")
-                    aa = core.advanced_analytics
-                    methods = {"K-Means": lambda: aa.run_kmeans(features, int(count)), "DBSCAN": lambda: aa.run_dbscan(features, eps, int(minimum)), "Hierarchical": lambda: aa.run_hierarchical(features, int(count)), "Gaussian mixture": lambda: aa.run_gmm(features, int(count))}
+                    methods = {
+                        "K-Means": lambda: aa.run_kmeans(features, count, scaling=scaling),
+                        "DBSCAN": lambda: aa.run_dbscan(features, eps, minimum, scaling=scaling),
+                        "Hierarchical": lambda: aa.run_hierarchical(features, count, linkage, scaling=scaling),
+                        "Gaussian mixture": lambda: aa.run_gmm(features, count, scaling=scaling),
+                    }
                     result = methods[method]()
-                    if not result.get('success'): raise ValueError(result.get('message'))
-                    st.session_state.cluster_result = (result, features)
+                    if not result["success"]:
+                        raise ValueError(result["message"])
+                    st.session_state.cluster_result = (result, method)
                 except Exception as error:
                     report_error(str(error))
-            if st.session_state.get('cluster_result'):
-                result, selected = st.session_state.cluster_result
-                frame = result['result_df']
+            if compare_col.button("Compare clustering methods", disabled=not features):
+                try:
+                    result = aa.compare_clustering(
+                        features, scaling=scaling, n_clusters=count, eps=eps,
+                        min_samples=minimum, linkage=linkage,
+                    )
+                    st.session_state.cluster_comparison = (result, tuple(features))
+                except Exception as error:
+                    report_error(str(error))
+            if st.session_state.get("cluster_result"):
+                result, fitted_method = st.session_state.cluster_result
+                selected = result["columns_used"]
+                st.caption(f"{fitted_method} · {result['scaling']} scaling · {', '.join(selected)}")
+                frame = result["result_df"]
                 view = frame.sample(min(5000, len(frame)), random_state=42).copy()
-                view['cluster'] = view['cluster'].astype(str)
-                fig = px.scatter(view, x=selected[0], y=selected[1], color='cluster') if len(selected) > 1 else px.histogram(view, x=selected[0], color='cluster')
+                view["cluster"] = view["cluster"].astype(str)
+                if len(selected) > 1:
+                    fig = px.scatter(view, x=selected[0], y=selected[1], color="cluster")
+                else:
+                    fig = px.histogram(view, x=selected[0], color="cluster")
                 st.plotly_chart(fig, use_container_width=True)
-                st.json({k: v for k, v in result.items() if k not in ('result_df', 'labels', 'probabilities', 'covariances')})
-                df_to_csv_download(frame, 'cluster_assignments.csv')
+                hidden = {"result_df", "labels", "probabilities", "covariances"}
+                st.json({key: value for key, value in result.items() if key not in hidden})
+                df_to_csv_download(frame, "cluster_assignments.csv")
+            if st.session_state.get("cluster_comparison"):
+                result, selected = st.session_state.cluster_comparison
+                st.caption(
+                    f"Comparison with k={result['optimal_k']} · {result['scaling']} scaling · {', '.join(selected)}"
+                )
+                for name, message in result["errors"].items():
+                    st.warning(f"{name}: {message}")
+                names = {"kmeans": "K-Means", "hierarchical": "Hierarchical", "gmm": "Gaussian mixture", "dbscan": "DBSCAN"}
+                rows = [
+                    {"method": names[name], **{key: value for key, value in metrics.items() if key != "cluster_sizes"}}
+                    for name, metrics in result["comparison"].items()
+                ]
+                if rows:
+                    comparison = pd.DataFrame(rows)
+                    st.dataframe(comparison, hide_index=True)
+                    df_to_csv_download(comparison, "clustering_comparison.csv")
 
     with guarded_tab(analytics):
         st.header("Anomaly Detection")

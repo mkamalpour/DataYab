@@ -54,6 +54,31 @@ def test_advanced_buttons_compute_and_persist_results():
         assert key in app.session_state
 
 
+def test_clustering_comparison_uses_selected_scaling_and_reports_noise():
+    core = DataYabCore()
+    core._set_dataset(pd.DataFrame({
+        "x": np.r_[np.linspace(0, 1, 15), np.linspace(20, 21, 15), 100],
+        "y": np.r_[np.linspace(0, 1, 15), np.linspace(20, 21, 15), 100],
+    }))
+    app = AppTest.from_file(str(APP))
+    app.session_state["core"] = core
+    app.session_state["data_loaded"] = True
+    app.run(timeout=20)
+    next(box for box in app.selectbox if box.label == "Clustering scaling").select("Min–Max").run(timeout=20)
+    next(field for field in app.number_input if field.label == "DBSCAN epsilon").set_value(0.05)
+    next(button for button in app.button if button.label == "Compare clustering methods").click().run(timeout=30)
+    assert not app.exception
+    assert not app.error
+    result, features = app.session_state["cluster_comparison"]
+    assert features == ("x", "y")
+    assert result["scaling"] == "minmax"
+    assert set(result["comparison"]) == {"kmeans", "hierarchical", "gmm", "dbscan"}
+    density = result["comparison"]["dbscan"]
+    assert density["n_clusters"] == 2
+    assert density["n_noise"] == 1
+    assert density["silhouette"] > 0.9
+
+
 def test_experiment_uses_working_table_and_renders_a_report():
     core = DataYabCore()
     core._set_dataset(pd.DataFrame({"x": np.arange(50), "outcome": np.arange(50) * 1.5}))

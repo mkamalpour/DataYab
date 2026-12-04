@@ -83,7 +83,7 @@ See the [project memory](docs/PROJECT_MEMORY.md) for the environment and general
 
 The Streamlit UI includes dedicated tabs for:
 - **Time Series**: Decomposition, ARIMA forecasting, stationarity testing (ADF)
-- **Clustering**: K-Means, DBSCAN, Hierarchical, Gaussian Mixture Models
+- **Clustering**: K-Means, DBSCAN, Hierarchical, and Gaussian Mixture Models. Select numeric features and standard, Min–Max, or robust scaling. Compare all four methods with the same scaling, inspect silhouette, Davies–Bouldin, Calinski–Harabasz, and noise counts, and export the comparison or assignments as CSV. For DBSCAN, quality metrics describe assigned rows and exclude noise. Silhouette uses at most 2,000 rows.
 - **Anomaly Detection**: Isolation Forest, Local Outlier Factor, One-Class SVM, Z-Score, IQR
 
 ## Modeling details

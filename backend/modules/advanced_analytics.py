@@ -6,7 +6,7 @@ import pandas as pd
 from sklearn.cluster import KMeans, DBSCAN, AgglomerativeClustering
 from sklearn.mixture import GaussianMixture
 from sklearn.decomposition import PCA
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import MinMaxScaler, RobustScaler, StandardScaler
 from sklearn.ensemble import IsolationForest
 from sklearn.neighbors import LocalOutlierFactor
 from sklearn.svm import OneClassSVM
@@ -213,232 +213,163 @@ class AdvancedAnalytics:
 
     # ==================== CLUSTERING ====================
 
-    def find_optimal_clusters(self, columns: List[str] = None, max_k: int = 10) -> Dict:
-        """Find optimal number of clusters using elbow method and silhouette score."""
+    def _clustering_data(self, columns, scaling, minimum_rows):
         self._require_data()
-
+        frame = self.dl.df
         if columns is None:
-            columns = self.dl.df.select_dtypes(include=np.number).columns.tolist()
+            columns = frame.select_dtypes(include=np.number).columns.tolist()
+        if not columns:
+            raise ValueError("Select at least one numeric clustering feature")
+        data = frame[columns]
+        keep = data.notna().all(axis=1).to_numpy()
+        retained = frame.iloc[keep].copy()
+        values = data.iloc[keep].to_numpy(dtype=float)
+        if len(values) < minimum_rows:
+            raise ValueError(f"Need at least {minimum_rows} complete rows")
+        if not np.isfinite(values).all():
+            raise ValueError("Clean infinite values before clustering")
+        scalers = {
+            "standard": StandardScaler,
+            "minmax": MinMaxScaler,
+            "robust": RobustScaler,
+        }
+        if scaling not in scalers:
+            raise ValueError("Choose standard, minmax, or robust scaling")
+        scaler = scalers[scaling]()
+        return retained, columns, scaler, scaler.fit_transform(values)
 
-        if len(columns) < 2:
-            return {"success": False, "message": "Need at least 2 numeric columns for clustering"}
+    @staticmethod
+    def _cluster_metrics(values, labels):
+        labels = np.asarray(labels)
+        keep = labels != -1
+        values, labels = values[keep], labels[keep]
+        result = dict(silhouette=None, calinski_harabasz=None, davies_bouldin=None)
+        if 1 < len(np.unique(labels)) < len(labels):
+            result.update(
+                calinski_harabasz=calinski_harabasz_score(values, labels),
+                davies_bouldin=davies_bouldin_score(values, labels),
+            )
+            if len(labels) > 2000:
+                rows = np.random.RandomState(42).permutation(len(labels))[:2000]
+                values, labels = values[rows], labels[rows]
+            if 1 < len(np.unique(labels)) < len(labels):
+                result["silhouette"] = silhouette_score(values, labels)
+        return result
 
-        data = self.dl.df[columns].dropna()
-        if len(data) < 10:
-            return {"success": False, "message": "Need at least 10 rows for clustering"}
-
-        # Scale data
-        scaler = StandardScaler()
-        data_scaled = scaler.fit_transform(data)
+    def find_optimal_clusters(self, columns: List[str] = None, max_k: int = 10,
+                              *, scaling: str = "standard") -> Dict:
+        """Evaluate K-Means across candidate cluster counts."""
+        try:
+            _, columns, _, values = self._clustering_data(columns, scaling, 10)
+            if len(columns) < 2:
+                raise ValueError("Need at least 2 numeric columns for clustering")
+        except ValueError as error:
+            return {"success": False, "message": str(error)}
 
         results = []
-        for k in range(2, min(max_k + 1, len(data))):
-            kmeans = KMeans(n_clusters=k, random_state=42, n_init=10)
-            labels = kmeans.fit_predict(data_scaled)
-
-            inertia = kmeans.inertia_
-            silhouette = silhouette_score(data_scaled, labels) if len(set(labels)) > 1 else -1
-            calinski = calinski_harabasz_score(data_scaled, labels) if len(set(labels)) > 1 else -1
-            davies = davies_bouldin_score(data_scaled, labels) if len(set(labels)) > 1 else -1
-
-            results.append({
-                "k": k,
-                "inertia": inertia,
-                "silhouette": silhouette,
-                "calinski_harabasz": calinski,
-                "davies_bouldin": davies
-            })
-
-        # Find optimal k (max silhouette)
-        best_k = max(results, key=lambda x: x['silhouette'])['k'] if results else 2
-
+        for k in range(2, min(max_k + 1, len(values))):
+            model = KMeans(n_clusters=k, random_state=42, n_init=10)
+            labels = model.fit_predict(values)
+            results.append({"k": k, "inertia": model.inertia_, **self._cluster_metrics(values, labels)})
+        valid = [row for row in results if row["silhouette"] is not None]
+        if not valid:
+            return {"success": False, "message": "No candidate produced a valid silhouette score", "results": results}
         return {
             "success": True,
             "results": results,
-            "optimal_k": best_k,
-            "columns_used": columns
+            "optimal_k": max(valid, key=lambda row: row["silhouette"])["k"],
+            "columns_used": columns,
+            "scaling": scaling,
         }
 
-    def run_kmeans(self, columns: List[str] = None, n_clusters: int = 3) -> Dict:
+    def _fit_cluster(self, model, columns, scaling, minimum_rows):
+        try:
+            frame, columns, scaler, values = self._clustering_data(columns, scaling, minimum_rows)
+            labels = model.fit_predict(values)
+        except ValueError as error:
+            return {"success": False, "message": str(error)}
+
+        frame["cluster"] = labels
+        sizes = pd.Series(labels).value_counts().sort_index()
+        result = {
+            "success": True,
+            "labels": labels.tolist(),
+            "cluster_sizes": sizes.to_dict(),
+            "n_clusters": int((sizes.index != -1).sum()),
+            "n_noise": int(sizes.get(-1, 0)),
+            "rows_used": len(frame),
+            "rows_dropped": len(self.dl.df) - len(frame),
+            "columns_used": columns,
+            "scaling": scaling,
+            "result_df": frame,
+            **self._cluster_metrics(values, labels),
+        }
+        if isinstance(model, KMeans):
+            centers = pd.DataFrame(scaler.inverse_transform(model.cluster_centers_), columns=columns)
+            result.update(inertia=model.inertia_, centers=centers.to_dict(orient="records"))
+        if isinstance(model, GaussianMixture):
+            probabilities = model.predict_proba(values)
+            for i, probability in enumerate(probabilities.T):
+                frame[f"cluster_{i}_prob"] = probability
+            result.update(
+                probabilities=probabilities.tolist(),
+                means=scaler.inverse_transform(model.means_).tolist(),
+                covariances=model.covariances_.tolist(),
+            )
+        return result
+
+    def run_kmeans(self, columns: List[str] = None, n_clusters: int = 3,
+                   *, scaling: str = "standard") -> Dict:
         """Run K-Means clustering."""
-        self._require_data()
+        model = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+        return self._fit_cluster(model, columns, scaling, n_clusters)
 
-        if columns is None:
-            columns = self.dl.df.select_dtypes(include=np.number).columns.tolist()
-
-        data = self.dl.df[columns].dropna()
-        if len(data) < n_clusters:
-            return {"success": False, "message": f"Need at least {n_clusters} rows"}
-
-        scaler = StandardScaler()
-        data_scaled = scaler.fit_transform(data)
-
-        kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-        labels = kmeans.fit_predict(data_scaled)
-
-        # Add cluster labels to dataframe
-        result_df = self.dl.df.loc[data.index].copy()
-        result_df['cluster'] = labels
-
-        # Cluster centers (in original scale)
-        centers = scaler.inverse_transform(kmeans.cluster_centers_)
-        centers_df = pd.DataFrame(centers, columns=columns)
-
-        # Cluster sizes
-        cluster_sizes = pd.Series(labels).value_counts().sort_index()
-
-        return {
-            "success": True,
-            "labels": labels.tolist(),
-            "cluster_sizes": cluster_sizes.to_dict(),
-            "centers": centers_df.to_dict(orient='records'),
-            "inertia": kmeans.inertia_,
-            "silhouette": silhouette_score(data_scaled, labels, sample_size=min(2000, len(labels)), random_state=42) if 1 < len(set(labels)) < len(labels) else None,
-            "result_df": result_df
-        }
-
-    def run_dbscan(self, columns: List[str] = None, eps: float = 0.5, min_samples: int = 5) -> Dict:
+    def run_dbscan(self, columns: List[str] = None, eps: float = 0.5, min_samples: int = 5,
+                   *, scaling: str = "standard") -> Dict:
         """Run DBSCAN clustering."""
-        self._require_data()
+        model = DBSCAN(eps=eps, min_samples=min_samples)
+        return self._fit_cluster(model, columns, scaling, min_samples)
 
-        if columns is None:
-            columns = self.dl.df.select_dtypes(include=np.number).columns.tolist()
-
-        data = self.dl.df[columns].dropna()
-        if len(data) < min_samples:
-            return {"success": False, "message": f"Need at least {min_samples} rows"}
-
-        scaler = StandardScaler()
-        data_scaled = scaler.fit_transform(data)
-
-        dbscan = DBSCAN(eps=eps, min_samples=min_samples)
-        labels = dbscan.fit_predict(data_scaled)
-
-        n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
-        n_noise = list(labels).count(-1)
-
-        result_df = self.dl.df.loc[data.index].copy()
-        result_df['cluster'] = labels
-
-        return {
-            "success": True,
-            "labels": labels.tolist(),
-            "n_clusters": n_clusters,
-            "n_noise": n_noise,
-            "result_df": result_df
-        }
-
-    def run_hierarchical(self, columns: List[str] = None, n_clusters: int = 3, linkage: str = 'ward') -> Dict:
+    def run_hierarchical(self, columns: List[str] = None, n_clusters: int = 3, linkage: str = "ward",
+                         *, scaling: str = "standard") -> Dict:
         """Run Agglomerative Hierarchical Clustering."""
-        self._require_data()
+        model = AgglomerativeClustering(n_clusters=n_clusters, linkage=linkage)
+        return self._fit_cluster(model, columns, scaling, n_clusters)
 
-        if columns is None:
-            columns = self.dl.df.select_dtypes(include=np.number).columns.tolist()
-
-        data = self.dl.df[columns].dropna()
-        if len(data) < n_clusters:
-            return {"success": False, "message": f"Need at least {n_clusters} rows"}
-
-        scaler = StandardScaler()
-        data_scaled = scaler.fit_transform(data)
-
-        clustering = AgglomerativeClustering(n_clusters=n_clusters, linkage=linkage)
-        labels = clustering.fit_predict(data_scaled)
-
-        result_df = self.dl.df.loc[data.index].copy()
-        result_df['cluster'] = labels
-
-        return {
-            "success": True,
-            "labels": labels.tolist(),
-            "cluster_sizes": pd.Series(labels).value_counts().sort_index().to_dict(),
-            "result_df": result_df
-        }
-
-    def run_gmm(self, columns: List[str] = None, n_components: int = 3) -> Dict:
+    def run_gmm(self, columns: List[str] = None, n_components: int = 3,
+                *, scaling: str = "standard") -> Dict:
         """Run Gaussian Mixture Model clustering."""
-        self._require_data()
+        model = GaussianMixture(n_components=n_components, random_state=42)
+        return self._fit_cluster(model, columns, scaling, max(2, n_components))
 
-        if columns is None:
-            columns = self.dl.df.select_dtypes(include=np.number).columns.tolist()
-
-        data = self.dl.df[columns].dropna()
-        if len(data) < n_components:
-            return {"success": False, "message": f"Need at least {n_components} rows"}
-
-        scaler = StandardScaler()
-        data_scaled = scaler.fit_transform(data)
-
-        gmm = GaussianMixture(n_components=n_components, random_state=42)
-        gmm.fit(data_scaled)
-        labels = gmm.predict(data_scaled)
-        probs = gmm.predict_proba(data_scaled)
-
-        result_df = self.dl.df.loc[data.index].copy()
-        result_df['cluster'] = labels
-        for i in range(n_components):
-            result_df[f'cluster_{i}_prob'] = probs[:, i]
-
-        return {
-            "success": True,
-            "labels": labels.tolist(),
-            "probabilities": probs.tolist(),
-            "cluster_sizes": pd.Series(labels).value_counts().sort_index().to_dict(),
-            "means": scaler.inverse_transform(gmm.means_).tolist(),
-            "covariances": gmm.covariances_.tolist(),
-            "result_df": result_df
+    def compare_clustering(self, columns: List[str] = None, *, scaling: str = "standard",
+                           n_clusters: Optional[int] = None, eps: float = 0.5,
+                           min_samples: int = 5, linkage: str = "ward") -> Dict:
+        """Compare all four clustering methods using the same features and scaling."""
+        if n_clusters is None:
+            optimal = self.find_optimal_clusters(columns, scaling=scaling)
+            if not optimal["success"]:
+                return optimal
+            n_clusters = optimal["optimal_k"]
+        runs = {
+            "kmeans": self.run_kmeans(columns, n_clusters, scaling=scaling),
+            "hierarchical": self.run_hierarchical(columns, n_clusters, linkage, scaling=scaling),
+            "gmm": self.run_gmm(columns, n_clusters, scaling=scaling),
+            "dbscan": self.run_dbscan(columns, eps, min_samples, scaling=scaling),
         }
-
-    def compare_clustering(self, columns: List[str] = None) -> Dict:
-        """Compare multiple clustering algorithms."""
-        self._require_data()
-
-        if columns is None:
-            columns = self.dl.df.select_dtypes(include=np.number).columns.tolist()
-
-        # Find optimal k
-        optimal = self.find_optimal_clusters(columns)
-        if not optimal['success']:
-            return optimal
-
-        k = optimal['optimal_k']
-
-        results = {}
-
-        # K-Means
-        km = self.run_kmeans(columns, k)
-        if km['success']:
-            results['kmeans'] = {
-                "silhouette": km['silhouette'],
-                "inertia": km['inertia'],
-                "cluster_sizes": km['cluster_sizes']
-            }
-
-        # Hierarchical
-        hc = self.run_hierarchical(columns, k)
-        if hc['success']:
-            labels = hc['labels']
-            scaler = StandardScaler()
-            data_scaled = scaler.fit_transform(self.dl.df[columns].dropna())
-            results['hierarchical'] = {
-                "silhouette": silhouette_score(data_scaled, labels) if len(set(labels)) > 1 else -1,
-                "cluster_sizes": hc['cluster_sizes']
-            }
-
-        # GMM
-        gmm = self.run_gmm(columns, k)
-        if gmm['success']:
-            labels = gmm['labels']
-            data_scaled = StandardScaler().fit_transform(self.dl.df[columns].dropna())
-            results['gmm'] = {
-                "silhouette": silhouette_score(data_scaled, labels) if len(set(labels)) > 1 else -1,
-                "cluster_sizes": gmm['cluster_sizes']
-            }
-
+        keys = (
+            "silhouette", "calinski_harabasz", "davies_bouldin", "inertia",
+            "cluster_sizes", "n_clusters", "n_noise", "rows_used", "rows_dropped",
+        )
         return {
-            "success": True,
-            "optimal_k": k,
-            "comparison": results
+            "success": any(run["success"] for run in runs.values()),
+            "optimal_k": n_clusters,
+            "scaling": scaling,
+            "comparison": {
+                name: {key: run[key] for key in keys if key in run}
+                for name, run in runs.items() if run["success"]
+            },
+            "errors": {name: run["message"] for name, run in runs.items() if not run["success"]},
         }
 
     # ==================== ANOMALY DETECTION ====================
