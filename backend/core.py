@@ -590,6 +590,19 @@ class DataYabCore:
     ) -> Dict:
         return self.model_trainer.train_stacked_model(base_model_1, base_model_2, meta_model)
 
+    def train_ensemble(
+        self,
+        method: str,
+        base_models: List[str],
+        weights: Optional[List[float]] = None,
+        meta_model: str = "Logistic Regression",
+        cv: int = 5,
+    ) -> Dict:
+        """Train a hard-voting, soft-voting, or stacking ensemble."""
+        return self.model_trainer.train_ensemble(
+            method, base_models, weights, meta_model, cv
+        )
+
     def get_cross_val_score(self, cv: int = 5) -> Dict:
         return self.model_trainer.get_cross_val_score(cv)
 

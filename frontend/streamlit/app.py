@@ -1348,26 +1348,100 @@ def main():
                     else:
                         report_error(result.get("message", "Tuning failed"))
 
-            # Stacked Model
+            # Ensembles
             st.divider()
-            st.subheader("🔗 Stacked Model")
+            st.subheader("🤝 Ensembles")
             trained_models = core.get_trained_models()
-            if len(trained_models) >= 2:
-                base1 = st.selectbox("Base Model 1", trained_models, key="stack1")
-                base2 = st.selectbox("Base Model 2", trained_models, key="stack2")
-                meta = st.selectbox("Meta Learner", list(model_catalog(core.problem_type)))
+            if len(trained_models) < 2:
+                st.info("Train at least 2 models to create an ensemble.")
+            else:
+                is_regression = core.problem_type == "regression"
+                method_options = (
+                    ["Soft Voting", "Stacking"]
+                    if is_regression
+                    else ["Hard Voting", "Soft Voting", "Stacking"]
+                )
+                ensemble_method = st.selectbox(
+                    "Ensemble Type", method_options, key="ensemble_method"
+                )
+                bases = st.multiselect(
+                    "Base Models",
+                    trained_models,
+                    default=trained_models[:3],
+                    key="ensemble_bases",
+                )
 
-                if st.button("Train Stacked Model") and base1 != base2:
-                    with st.spinner("Training stacked model..."):
-                        result = core.train_stacked_model(base1, base2, meta)
+                weights = None
+                meta_model = "Logistic Regression"
+                ensemble_cv = 5
+                if ensemble_method in ("Hard Voting", "Soft Voting"):
+                    weights_text = st.text_input(
+                        "Weights (comma-separated)",
+                        value="1,1,1",
+                        key="ensemble_weights",
+                    )
+                    if weights_text.strip():
+                        try:
+                            weights = [
+                                float(value)
+                                for value in weights_text.split(",")
+                                if value.strip() != ""
+                            ]
+                        except ValueError:
+                            st.error("Weights must be numbers separated by commas.")
+                else:
+                    meta_model = st.selectbox(
+                        "Meta Learner",
+                        list(model_catalog(core.problem_type)),
+                        key="ensemble_meta",
+                    )
+                    ensemble_cv = st.number_input(
+                        "Stacking CV Folds", 2, 10, 5, key="ensemble_cv"
+                    )
+
+                weights_valid = weights is None or len(weights) == len(bases)
+                if weights is not None and not weights_valid:
+                    st.warning("Weights must match the number of base models.")
+
+                if st.button(
+                    "Train Ensemble",
+                    type="primary",
+                    disabled=len(bases) < 2 or not weights_valid,
+                ):
+                    method_key = (
+                        "hard"
+                        if ensemble_method == "Hard Voting"
+                        else "soft"
+                        if ensemble_method == "Soft Voting"
+                        else "stack"
+                    )
+                    with st.spinner("Training ensemble..."):
+                        result = core.train_ensemble(
+                            method_key,
+                            bases,
+                            weights=weights,
+                            meta_model=meta_model,
+                            cv=int(ensemble_cv),
+                        )
                         if result["success"]:
-                            st.success(f"Stacked model trained: {result['model']}")
+                            st.success(f"Ensemble trained: {result['model']}")
                             st.session_state.model_trained = True
+                            metrics = core.get_metrics()
+                            if core.problem_type == "classification":
+                                mcol1, mcol2, mcol3, mcol4 = st.columns(4)
+                                mcol1.metric("Accuracy", format_metric(metrics.get("accuracy")))
+                                mcol2.metric("Balanced Acc", format_metric(metrics.get("balanced_accuracy")))
+                                mcol3.metric("Macro F1", format_metric(metrics.get("macro_f1")))
+                                mcol4.metric("ROC-AUC", format_metric(metrics.get("roc_auc")))
+                            else:
+                                mcol1, mcol2, mcol3, mcol4 = st.columns(4)
+                                mcol1.metric("R²", format_metric(metrics.get("r2")))
+                                mcol2.metric("RMSE", format_metric(metrics.get("rmse")))
+                                mcol3.metric("MAE", format_metric(metrics.get("mae")))
+                                mcol4.metric("RMSE Skill", format_metric(metrics.get("rmse_skill")))
                             st.rerun()
                         else:
-                            report_error(result.get("message", "Failed"))
-            else:
-                st.info("Train at least 2 models to create a stacked model.")
+                            report_error(result.get("message", "Ensemble training failed"))
 
     # ==================== TAB 6: EVALUATE ====================
     with guarded_tab(modeling):

@@ -14,6 +14,7 @@ from sklearn.ensemble import (
     RandomForestClassifier, RandomForestRegressor,
     GradientBoostingClassifier, GradientBoostingRegressor,
     StackingClassifier, StackingRegressor,
+    VotingClassifier, VotingRegressor,
     HistGradientBoostingClassifier, HistGradientBoostingRegressor,
     ExtraTreesClassifier, ExtraTreesRegressor
 )
@@ -284,6 +285,22 @@ class ModelTrainer:
 
     def _extract_feature_importance(self):
         self.feature_importance = {}
+        if hasattr(self.model, "estimators_"):
+            importances = []
+            for base in self.model.estimators_:
+                base_estimator = (
+                    base.named_steps.get("model")
+                    if hasattr(base, "named_steps")
+                    else base
+                )
+                if hasattr(base_estimator, "feature_importances_"):
+                    importances.append(base_estimator.feature_importances_)
+            if importances and all(len(values) == len(self.fe.feature_names) for values in importances):
+                values = np.mean(importances, axis=0)
+                self.feature_importance = {
+                    n: float(v) for n, v in zip(self.fe.feature_names, values)
+                }
+            return
         estimator = (
             self.model.named_steps.get("model")
             if hasattr(self.model, "named_steps")
@@ -386,6 +403,110 @@ class ModelTrainer:
             "model": name,
             "base_models": [base_model_1, base_model_2],
             "meta_model": meta_model,
+            "elapsed": round(time.monotonic() - start, 3),
+        }
+
+    def train_ensemble(
+        self,
+        method: str,
+        base_models: List[str],
+        weights: Optional[List[float]] = None,
+        meta_model: str = "Logistic Regression",
+        cv: int = 5,
+    ) -> Dict:
+        """Train a voting or stacking ensemble from already-trained base models."""
+        if self.fe._raw_train is None:
+            raise ValueError("Split data first.")
+        if method not in {"hard", "soft", "stack"}:
+            raise ValueError("Method must be 'hard', 'soft', or 'stack'.")
+        if len(base_models) < 2:
+            raise ValueError("Choose at least two base models.")
+        if len(set(base_models)) != len(base_models):
+            raise ValueError("Base models must be distinct.")
+        missing = [name for name in base_models if name not in self.trained_models]
+        if missing:
+            raise ValueError(f"Train these base models first: {', '.join(missing)}")
+
+        models = model_catalog(self.fe.problem_type)
+        if weights is None:
+            weights = [1.0] * len(base_models)
+        if len(weights) != len(base_models):
+            raise ValueError("Weights must match the number of base models.")
+        weights = [float(weight) for weight in weights]
+        if any(weight < 0 for weight in weights) or sum(weights) <= 0:
+            raise ValueError("Weights must be non-negative and sum to a positive value.")
+
+        if method == "hard" and self.fe.problem_type != "classification":
+            raise ValueError("Hard voting is classification-only; use soft voting or stacking for regression.")
+
+        estimators = [
+            (name, clone(self.trained_models[name]["model"]))
+            for name in base_models
+        ]
+
+        if method == "stack":
+            if self.fe.problem_type == "classification":
+                if meta_model not in models:
+                    raise ValueError("Meta model is incompatible with this task.")
+                final_estimator = models[meta_model]
+                ensemble = StackingClassifier(
+                    estimators=estimators,
+                    final_estimator=final_estimator,
+                    cv=self._cv_splitter(cv),
+                    stack_method="auto",
+                    n_jobs=1,
+                )
+            else:
+                if meta_model not in models:
+                    if meta_model == "Logistic Regression":
+                        meta_model = "Ridge"
+                    else:
+                        raise ValueError("Meta model is incompatible with this task.")
+                ensemble = StackingRegressor(
+                    estimators=estimators,
+                    final_estimator=models[meta_model],
+                    cv=self._cv_splitter(cv),
+                    n_jobs=1,
+                )
+        else:
+            if self.fe.problem_type == "classification":
+                ensemble = VotingClassifier(
+                    estimators=estimators,
+                    voting=method,
+                    weights=weights,
+                )
+            else:
+                ensemble = VotingRegressor(
+                    estimators=estimators,
+                    weights=weights,
+                )
+
+        start = time.monotonic()
+        ensemble.fit(self.fe._raw_train, self.fe.y_train)
+
+        joined = " + ".join(base_models)
+        name = (
+            f"Stacked: {joined} (meta: {meta_model})"
+            if method == "stack"
+            else f"{method.capitalize()} Voting: {joined}"
+        )
+        first = self.trained_models[base_models[0]]
+        self.trained_models[name] = {
+            "model": ensemble,
+            "feature_names": list(first["feature_names"]),
+            "input_names": list(first["input_names"]),
+            "schema": copy.deepcopy(first["schema"]),
+        }
+        self.available_models = list(self.trained_models)
+        self.select_model(name)
+
+        return {
+            "success": True,
+            "model": name,
+            "method": method,
+            "base_models": list(base_models),
+            "weights": weights,
+            "meta_model": meta_model if method == "stack" else None,
             "elapsed": round(time.monotonic() - start, 3),
         }
 
